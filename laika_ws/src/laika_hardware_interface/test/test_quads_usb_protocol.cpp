@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "laika_hardware_interface/quads_usb_protocol.hpp"
@@ -14,6 +15,39 @@ namespace
 std::vector<uint8_t> bytes(std::initializer_list<int> v)
 {
   return std::vector<uint8_t>(v.begin(), v.end());
+}
+
+// STATE payload as the firmware's packed struct lays it out (usb_state.h):
+// 12 x (q, qd, tau_cmd) f32, then sys_state. Every value is different, so a mixed-up
+// joint or field shows up. Built with memcpy, not with the code under test.
+std::vector<uint8_t> state_payload(uint8_t sys_state)
+{
+  std::vector<uint8_t> p(kStatePayloadSize);
+  for (size_t i = 0; i < kMaxJoints * 3; ++i) {
+    const float v = 0.5f + static_cast<float>(i);
+    std::memcpy(&p[i * 4], &v, 4);
+  }
+  p.back() = sys_state;
+  return p;
+}
+
+std::vector<uint8_t> make_frame(uint8_t type, const std::vector<uint8_t> & payload)
+{
+  std::vector<uint8_t> f(kMaxFrameSize);
+  f.resize(build_frame(type, 7, payload.data(), payload.size(), f.data(), f.size()));
+  return f;
+}
+
+// Feed bytes to the reader, return the type of every good frame that came out
+std::vector<int> feed(FrameReader & reader, const std::vector<uint8_t> & data)
+{
+  std::vector<int> types;
+  for (uint8_t b : data) {
+    if (reader.push(b)) {
+      types.push_back(reader.type());
+    }
+  }
+  return types;
 }
 }  // namespace
 
@@ -131,4 +165,106 @@ TEST(Frame, RejectsOversizedPayload)
   uint8_t payload[kMaxPayload + 1] = {};
   uint8_t out[kMaxFrameSize + 8];
   EXPECT_EQ(build_frame(kCmdJoints, 0, payload, sizeof(payload), out, sizeof(out)), 0u);
+}
+
+TEST(State, PayloadIs145BytesAndUnpacks)
+{
+  EXPECT_EQ(kStatePayloadSize, 145u);  // _Static_assert in the firmware's usb_state.h
+  const auto p = state_payload(5);
+  StateReport s;
+  ASSERT_TRUE(unpack_state(p.data(), p.size(), s));
+  for (size_t j = 0; j < kMaxJoints; ++j) {
+    EXPECT_FLOAT_EQ(s.joints[j].q, 0.5f + 3.0f * j);
+    EXPECT_FLOAT_EQ(s.joints[j].qd, 1.5f + 3.0f * j);
+    EXPECT_FLOAT_EQ(s.joints[j].tau_cmd, 2.5f + 3.0f * j);
+  }
+  EXPECT_EQ(s.sys_state, kSysRunning);
+}
+
+TEST(State, RejectsWrongLength)
+{
+  auto p = state_payload(5);
+  StateReport s;
+  EXPECT_FALSE(unpack_state(p.data(), p.size() - 1, s));
+  p.push_back(0);
+  EXPECT_FALSE(unpack_state(p.data(), p.size(), s));
+}
+
+TEST(State, RejectsNanAndInf)
+{
+  for (float bad : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+    auto p = state_payload(5);
+    std::memcpy(&p[4], &bad, 4);  // joint 0 qd
+    StateReport s;
+    EXPECT_FALSE(unpack_state(p.data(), p.size(), s));
+  }
+}
+
+TEST(FrameReader, ReadsFrameSplitAtEveryPosition)
+{
+  const auto payload = state_payload(5);
+  const auto f = make_frame(kState, payload);
+  for (size_t cut = 0; cut <= f.size(); ++cut) {
+    FrameReader r;
+    auto types = feed(r, {f.begin(), f.begin() + cut});
+    for (int t : feed(r, {f.begin() + cut, f.end()})) {types.push_back(t);}
+    ASSERT_EQ(types, std::vector<int>{kState}) << "cut at " << cut;
+    EXPECT_EQ(std::vector<uint8_t>(r.payload(), r.payload() + r.payload_size()), payload);
+  }
+}
+
+TEST(FrameReader, ReadsTwoFramesInOneGo)
+{
+  auto data = make_frame(kState, state_payload(5));
+  const auto ack = make_frame(0x83, {0x03, 0x01, 0x00, 0x00});
+  data.insert(data.end(), ack.begin(), ack.end());
+  FrameReader r;
+  EXPECT_EQ(feed(r, data), (std::vector<int>{kState, 0x83}));
+  EXPECT_EQ(r.bad_frames(), 0u);
+}
+
+TEST(FrameReader, DropsCorruptFrameAndReadsTheNext)
+{
+  const auto good = make_frame(kState, state_payload(5));
+  auto data = good;
+  data[20] ^= 0x01;  // one flipped bit
+  if (data[20] == 0) {data[20] = 0x02;}  // keep it inside the frame
+  data.insert(data.end(), good.begin(), good.end());
+  FrameReader r;
+  EXPECT_EQ(feed(r, data), std::vector<int>{kState});
+  EXPECT_EQ(r.bad_frames(), 1u);
+}
+
+TEST(FrameReader, RejectsLenFieldThatDoesNotMatch)
+{
+  // Valid CRC, but len says 5 and only 2 payload bytes follow
+  uint8_t raw[8] = {kState, 0, 0, 5, 1, 2, 0, 0};
+  const uint16_t crc = crc16(raw, 6);
+  raw[6] = static_cast<uint8_t>(crc & 0xFF);
+  raw[7] = static_cast<uint8_t>(crc >> 8);
+  uint8_t enc[16];
+  const size_t n = cobs_encode(raw, sizeof(raw), enc);
+  std::vector<uint8_t> data(enc, enc + n);
+  data.push_back(0);
+  FrameReader r;
+  EXPECT_TRUE(feed(r, data).empty());
+  EXPECT_EQ(r.bad_frames(), 1u);
+}
+
+TEST(FrameReader, SurvivesGarbageWithoutDelimiter)
+{
+  FrameReader r;
+  EXPECT_TRUE(feed(r, std::vector<uint8_t>(10000, 0x55)).empty());
+  EXPECT_TRUE(feed(r, {0x00}).empty());
+  EXPECT_EQ(r.bad_frames(), 1u);
+  EXPECT_EQ(feed(r, make_frame(kState, state_payload(5))), std::vector<int>{kState});
+}
+
+TEST(FrameReader, ReadsLargestFrameAndIgnoresEmptyOnes)
+{
+  FrameReader r;
+  EXPECT_TRUE(feed(r, {0x00, 0x00, 0x00}).empty());
+  EXPECT_EQ(feed(r, make_frame(0x90, std::vector<uint8_t>(kMaxPayload, 0xAA))), std::vector<int>{0x90});
+  EXPECT_EQ(r.payload_size(), kMaxPayload);
+  EXPECT_EQ(r.bad_frames(), 0u);
 }

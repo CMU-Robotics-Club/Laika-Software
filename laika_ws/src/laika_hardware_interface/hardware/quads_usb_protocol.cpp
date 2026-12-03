@@ -1,5 +1,6 @@
 #include "laika_hardware_interface/quads_usb_protocol.hpp"
 
+#include <cmath>
 #include <cstring>
 
 namespace laika_hardware_interface::quads_usb
@@ -23,6 +24,22 @@ void put_f32_le(uint8_t * p, float f)
   for (int i = 0; i < 4; ++i) {
     p[i] = static_cast<uint8_t>(v >> (8 * i));
   }
+}
+
+uint16_t get_u16_le(const uint8_t * p)
+{
+  return static_cast<uint16_t>(p[0] | (p[1] << 8));
+}
+
+float get_f32_le(const uint8_t * p)
+{
+  uint32_t v = 0;
+  for (int i = 0; i < 4; ++i) {
+    v |= static_cast<uint32_t>(p[i]) << (8 * i);
+  }
+  float f;
+  std::memcpy(&f, &v, sizeof(f));
+  return f;
 }
 
 }  // namespace
@@ -126,6 +143,64 @@ void pack_joints(const JointsCommand & cmd, uint8_t * out)
     put_f32_le(p + 4, cmd[i].qd_des);
     put_f32_le(p + 8, cmd[i].tau_ff);
   }
+}
+
+bool unpack_state(const uint8_t * payload, size_t len, StateReport & out)
+{
+  if (len != kStatePayloadSize) {
+    return false;
+  }
+  StateReport s;
+  for (size_t i = 0; i < kMaxJoints; ++i) {
+    const uint8_t * p = payload + i * 3 * sizeof(float);
+    auto & j = s.joints[i];
+    j.q = get_f32_le(p + 0);
+    j.qd = get_f32_le(p + 4);
+    j.tau_cmd = get_f32_le(p + 8);
+    if (!std::isfinite(j.q) || !std::isfinite(j.qd) || !std::isfinite(j.tau_cmd)) {
+      return false;
+    }
+  }
+  s.sys_state = payload[kStatePayloadSize - 1];
+  out = s;
+  return true;
+}
+
+bool FrameReader::push(uint8_t byte)
+{
+  if (byte != 0x00) {
+    if (size_ < sizeof(encoded_)) {
+      encoded_[size_++] = byte;
+    } else {
+      overflow_ = true;
+    }
+    return false;
+  }
+
+  // 0x00 never appears inside a frame, so it always means "end of frame"
+  const bool empty = size_ == 0;
+  const bool ok = !empty && !overflow_ && decode();
+  if (!ok && !empty) {
+    ++bad_frames_;
+  }
+  size_ = 0;
+  overflow_ = false;
+  return ok;
+}
+
+bool FrameReader::decode()
+{
+  const size_t n = cobs_decode(encoded_, size_, raw_);
+  return n >= kHeaderSize + kCrcSize &&
+         n == kHeaderSize + raw_[3] + kCrcSize &&
+         get_u16_le(&raw_[n - kCrcSize]) == crc16(raw_, n - kCrcSize);
+}
+
+void FrameReader::reset()
+{
+  size_ = 0;
+  overflow_ = false;
+  bad_frames_ = 0;
 }
 
 }  // namespace laika_hardware_interface::quads_usb
