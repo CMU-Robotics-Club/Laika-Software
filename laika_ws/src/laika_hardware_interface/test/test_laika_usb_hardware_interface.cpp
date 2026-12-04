@@ -1,6 +1,7 @@
 // Runs LaikaUsbHardwareInterface against a pseudo-terminal instead of the STM32:
-// the plugin writes to the pty's slave side, the test reads the master side and
-// decodes the frames the way the firmware does. No board and no ROS tools needed.
+// the plugin uses the pty's slave side, the test plays the STM32 on the master side:
+// it decodes CMD_JOINTS the way the firmware does and sends STATE frames back.
+// No board and no ROS tools needed.
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
@@ -18,6 +19,7 @@
 using laika_hardware_interface::LaikaUsbHardwareInterface;
 using namespace laika_hardware_interface::quads_usb;
 using hardware_interface::CallbackReturn;
+using hardware_interface::return_type;
 
 namespace
 {
@@ -89,6 +91,44 @@ protected:
     ASSERT_EQ(hw_.on_configure(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
     ASSERT_EQ(hw_.on_activate(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
     commands_ = hw_.export_command_interfaces();
+    states_ = hw_.export_state_interfaces();
+  }
+
+  double state(const std::string & name)
+  {
+    for (auto & s : states_) {
+      if (s.get_name() == name) {
+        return s.get_optional().value();
+      }
+    }
+    ADD_FAILURE() << "no state interface " << name;
+    return 0.0;
+  }
+
+  return_type read_at(double t_s)
+  {
+    return hw_.read(rclcpp::Time(static_cast<int64_t>(t_s * 1e9)), rclcpp::Duration(0, 0));
+  }
+
+  // Play the STM32: send one frame to the plugin
+  void send_frame(uint8_t type, const std::vector<uint8_t> & payload)
+  {
+    uint8_t f[kMaxFrameSize];
+    const size_t n = build_frame(type, 1, payload.data(), payload.size(), f, sizeof(f));
+    ASSERT_EQ(::write(master_, f, n), static_cast<ssize_t>(n));
+  }
+
+  // STATE with knee in slot 0 and hip in slot 1, like the firmware
+  void send_state(uint8_t sys_state, float knee_q = 0, float knee_qd = 0, float hip_q = 0,
+    float hip_qd = 0)
+  {
+    std::vector<uint8_t> p(kStatePayloadSize, 0);
+    std::memcpy(&p[0], &knee_q, 4);
+    std::memcpy(&p[4], &knee_qd, 4);
+    std::memcpy(&p[12], &hip_q, 4);
+    std::memcpy(&p[16], &hip_qd, 4);
+    p.back() = sys_state;
+    send_frame(kState, p);
   }
 
   void set(const std::string & name, double v)
@@ -142,6 +182,7 @@ protected:
   std::string slave_name_;
   LaikaUsbHardwareInterface hw_;
   std::vector<hardware_interface::CommandInterface> commands_;
+  std::vector<hardware_interface::StateInterface> states_;
 };
 
 }  // namespace
@@ -231,4 +272,132 @@ TEST_F(UsbHardwareTest, ConfigureFailsWithoutPort)
 {
   ASSERT_EQ(hw_.on_init(make_params("/dev/does_not_exist")), CallbackReturn::SUCCESS);
   EXPECT_EQ(hw_.on_configure(rclcpp_lifecycle::State()), CallbackReturn::ERROR);
+}
+
+////////////////////// read() /////////////////////////
+TEST_F(UsbHardwareTest, ReadFillsEachJointFromItsSlot)
+{
+  activate();
+  send_state(kSysRunning, 0.2f, 1.5f, -0.3f, -2.5f);
+  ASSERT_EQ(read_at(1.0), return_type::OK);
+  EXPECT_FLOAT_EQ(state("knee_joint/position"), 0.2f);
+  EXPECT_FLOAT_EQ(state("knee_joint/velocity"), 1.5f);
+  EXPECT_FLOAT_EQ(state("hip_joint/position"), -0.3f);
+  EXPECT_FLOAT_EQ(state("hip_joint/velocity"), -2.5f);
+}
+
+TEST_F(UsbHardwareTest, ReadReportsTheRobotNotTheCommand)
+{
+  activate();
+  set("hip_joint/position", 0.4);
+  set("knee_joint/position", 0.4);
+  ASSERT_EQ(read_at(1.0), return_type::OK);
+  EXPECT_EQ(state("hip_joint/position"), 0.0);  // no STATE yet: must not echo 0.4
+  send_state(kSysRunning, 0.01f, 0, 0.02f, 0);
+  ASSERT_EQ(read_at(1.01), return_type::OK);
+  EXPECT_FLOAT_EQ(state("knee_joint/position"), 0.01f);
+  EXPECT_FLOAT_EQ(state("hip_joint/position"), 0.02f);
+}
+
+TEST_F(UsbHardwareTest, ReadUsesTheNewestOfSeveralStates)
+{
+  activate();
+  send_state(kSysRunning, 0.1f);
+  send_state(kSysRunning, 0.2f);
+  ASSERT_EQ(read_at(1.0), return_type::OK);
+  EXPECT_FLOAT_EQ(state("knee_joint/position"), 0.2f);
+}
+
+TEST_F(UsbHardwareTest, ReadKeepsTheLastValueBetweenStates)
+{
+  activate();
+  send_state(kSysRunning, 0.1f);
+  ASSERT_EQ(read_at(1.0), return_type::OK);
+  ASSERT_EQ(read_at(1.005), return_type::OK);  // 200 Hz loop, 100 Hz STATE
+  EXPECT_FLOAT_EQ(state("knee_joint/position"), 0.1f);
+}
+
+TEST_F(UsbHardwareTest, ReadFailsWhenNoStateEverArrives)
+{
+  activate();
+  EXPECT_EQ(read_at(1.0), return_type::OK);  // the 100 ms start here
+  EXPECT_EQ(read_at(1.099), return_type::OK);
+  EXPECT_EQ(read_at(1.101), return_type::ERROR);
+}
+
+TEST_F(UsbHardwareTest, ReadFailsWhenStatesStop)
+{
+  activate();
+  for (double t : {1.0, 1.08, 1.16}) {
+    send_state(kSysRunning);
+    ASSERT_EQ(read_at(t), return_type::OK);
+  }
+  EXPECT_EQ(read_at(1.25), return_type::OK);
+  EXPECT_EQ(read_at(1.27), return_type::ERROR);
+}
+
+TEST_F(UsbHardwareTest, LateLoopIsNotATimeoutIfAStateIsWaiting)
+{
+  activate();
+  ASSERT_EQ(read_at(1.0), return_type::OK);
+  send_state(kSysRunning);
+  EXPECT_EQ(read_at(1.5), return_type::OK);  // our loop stalled, the board did not
+}
+
+TEST_F(UsbHardwareTest, OtherMessagesAndBadStatesDoNotCountAsState)
+{
+  activate();
+  ASSERT_EQ(read_at(1.0), return_type::OK);
+  send_frame(0x83, {0x03, 0x01, 0x00, 0x00});              // ACK
+  send_frame(kState, std::vector<uint8_t>(144, 0));        // wrong length
+  ASSERT_EQ(read_at(1.05), return_type::OK);
+  EXPECT_EQ(read_at(1.101), return_type::ERROR);
+}
+
+TEST_F(UsbHardwareTest, StartupStagesAreOkFaultIsError)
+{
+  activate();
+  double t = 1.0;
+  for (uint8_t s = 0; s <= kSysRunning; ++s) {
+    send_state(s);
+    EXPECT_EQ(read_at(t += 0.01), return_type::OK) << "sys_state " << int(s);
+  }
+  send_state(kSysFault, 0.3f);
+  EXPECT_EQ(read_at(t += 0.01), return_type::ERROR);
+  EXPECT_FLOAT_EQ(state("knee_joint/position"), 0.3f);  // still shows where it stopped
+}
+
+TEST_F(UsbHardwareTest, ReadFailsWhenThePortIsGone)
+{
+  activate();
+  send_state(kSysRunning);
+  ASSERT_EQ(read_at(1.0), return_type::OK);
+  close(master_);  // like pulling the USB cable
+  master_ = -1;
+  EXPECT_EQ(read_at(1.005), return_type::ERROR);  // at once, not after 100 ms
+}
+
+TEST_F(UsbHardwareTest, NoTimeoutOrFaultErrorWhileInactive)
+{
+  activate();
+  ASSERT_EQ(hw_.on_deactivate(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+  EXPECT_EQ(read_at(1.0), return_type::OK);
+  send_state(kSysFault);
+  EXPECT_EQ(read_at(5.0), return_type::OK);
+}
+
+TEST_F(UsbHardwareTest, AfterAnErrorItStopsSendingAndCanStartAgain)
+{
+  activate();
+  set("hip_joint/position", 0.1);
+  set("knee_joint/position", 0.1);
+  ASSERT_EQ(hw_.on_error(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+  write_at(1.0);
+  EXPECT_TRUE(read_frames().empty());
+
+  ASSERT_EQ(hw_.on_configure(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+  ASSERT_EQ(hw_.on_activate(rclcpp_lifecycle::State()), CallbackReturn::SUCCESS);
+  EXPECT_EQ(read_at(9.0), return_type::OK);  // the 100 ms restart, old times are forgotten
+  send_state(kSysRunning, 0.1f);
+  EXPECT_EQ(read_at(9.05), return_type::OK);
 }

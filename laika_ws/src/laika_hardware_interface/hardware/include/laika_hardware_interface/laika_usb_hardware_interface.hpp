@@ -1,9 +1,11 @@
 // ros2_control hardware interface that sends joint setpoints to the STM32 over USB
 // (Quads USB protocol, CMD_JOINTS). The STM32 runs the 1 kHz PD loop and talks
-// CAN to the ODrives; this side only streams q_des / qd_des / tau_ff.
+// CAN to the ODrives; this side streams q_des / qd_des / tau_ff and reads the joint
+// state back from the STATE report (0x84, every 10 ms).
 //
-// Not done yet (the protocol has no STM32 -> host state message): read() echoes
-// the commands back as the state. No CMD_GAINS / ACK handling yet.
+// The firmware must send STATE (quads_firmware branch feat/usb-state). With older
+// firmware read() returns ERROR 100 ms after activation.
+// No CMD_GAINS / ACK handling yet.
 #ifndef LAIKA_HARDWARE_INTERFACE__LAIKA_USB_HARDWARE_INTERFACE_HPP_
 #define LAIKA_HARDWARE_INTERFACE__LAIKA_USB_HARDWARE_INTERFACE_HPP_
 
@@ -36,6 +38,7 @@ public:
   hardware_interface::CallbackReturn on_deactivate(const rclcpp_lifecycle::State &) override;
   hardware_interface::CallbackReturn on_cleanup(const rclcpp_lifecycle::State &) override;
   hardware_interface::CallbackReturn on_shutdown(const rclcpp_lifecycle::State &) override;
+  hardware_interface::CallbackReturn on_error(const rclcpp_lifecycle::State &) override;
 
   std::vector<hardware_interface::StateInterface> export_state_interfaces() override;
   std::vector<hardware_interface::CommandInterface> export_command_interfaces() override;
@@ -44,6 +47,10 @@ public:
   hardware_interface::return_type write(const rclcpp::Time & time, const rclcpp::Duration & period) override;
 
 private:
+  // Move everything waiting in the port into state_ / the joints.
+  // Returns false if the port is gone. `got_state` = at least one good STATE arrived.
+  bool receive(bool & got_state);
+
   static constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
   struct Joint
@@ -58,7 +65,7 @@ private:
     double velocity_command = 0.0;
     double effort_command = 0.0;
 
-    // state interfaces (echo of the last command until the protocol has feedback)
+    // state interfaces, from the last STATE report (0 until the leg is RUNNING)
     double position_state = 0.0;
     double velocity_state = 0.0;
   };
@@ -78,6 +85,13 @@ private:
   uint8_t frame_[quads_usb::kMaxFrameSize] = {};
   uint64_t frames_sent_ = 0;
   uint64_t frames_dropped_ = 0;
+
+  // receive side
+  quads_usb::FrameReader reader_;
+  quads_usb::StateReport state_;
+  bool have_state_ = false;        // a STATE arrived since the port was opened
+  rclcpp::Time last_state_time_;   // time of the last read() that got a STATE
+  bool state_timer_started_ = false;
   rclcpp::Clock throttle_clock_{RCL_STEADY_TIME};  // for rate-limited error logs
 };
 

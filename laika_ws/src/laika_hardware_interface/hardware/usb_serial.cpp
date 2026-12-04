@@ -70,4 +70,23 @@ long UsbSerial::write_some(const uint8_t * data, size_t n)
   return static_cast<long>(w);
 }
 
+long UsbSerial::read_some(uint8_t * data, size_t n)
+{
+  if (fd_ < 0) {
+    errno = EBADF;
+    return -1;
+  }
+  const ssize_t r = ::read(fd_, data, n);
+  if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+    return 0;  // nothing waiting
+  }
+  if (r == 0) {
+    // "Nothing waiting" is EAGAIN above (raw mode, VMIN = 1). A 0 here means the kernel
+    // hung up the port: the board was unplugged or reset.
+    errno = EIO;
+    return -1;
+  }
+  return static_cast<long>(r);
+}
+
 }  // namespace laika_hardware_interface

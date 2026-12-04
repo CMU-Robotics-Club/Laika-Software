@@ -27,6 +27,10 @@ public:
   // `n` if the OS buffer is full), or -1 on error (errno is set).
   long write_some(const uint8_t * data, size_t n);
 
+  // Read without blocking. Returns the number of bytes read, 0 if nothing is waiting,
+  // or -1 if the port failed or is gone (errno is set).
+  long read_some(uint8_t * data, size_t n);
+
 private:
   int fd_ = -1;
 };

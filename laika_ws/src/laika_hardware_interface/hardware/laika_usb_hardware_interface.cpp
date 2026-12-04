@@ -21,6 +21,24 @@ const rclcpp::Logger kLogger = rclcpp::get_logger("LaikaUsbHardwareInterface");
 using hardware_interface::CallbackReturn;
 using hardware_interface::return_type;
 
+// STATE comes every 10 ms, so this is 10 missed reports. Same limit as the firmware
+// uses for CMD_JOINTS.
+constexpr double kStateTimeoutS = 0.1;
+
+const char * sys_state_name(uint8_t s)
+{
+  switch (s) {  // firmware SystemState_t (joint_interface.h)
+    case 0: return "INIT";
+    case 1: return "WAIT_CAN (waiting for the ODrives; are they powered?)";
+    case 2: return "CLEAR_ERRORS";
+    case 3: return "ARM_MOTORS";
+    case 4: return "CALIBRATE_OFFSETS";
+    case quads_usb::kSysRunning: return "RUNNING";
+    case quads_usb::kSysFault: return "FAULT";
+    default: return "unknown";
+  }
+}
+
 // std::stod / std::stoi throw on bad text, and an exception from on_init takes down
 // the whole controller manager. These return false instead, so on_init can log which
 // parameter is wrong and return ERROR. The whole string must be a number ("12abc"
@@ -141,6 +159,9 @@ CallbackReturn LaikaUsbHardwareInterface::on_configure(const rclcpp_lifecycle::S
     RCLCPP_FATAL(kLogger, "Cannot open serial port: %s", error.c_str());
     return CallbackReturn::ERROR;
   }
+  reader_.reset();
+  state_ = {};
+  have_state_ = false;
   RCLCPP_INFO(kLogger, "Opened %s", serial_port_.c_str());
   return CallbackReturn::SUCCESS;
 }
@@ -160,6 +181,7 @@ CallbackReturn LaikaUsbHardwareInterface::on_activate(const rclcpp_lifecycle::St
   have_sent_ = false;
   frames_sent_ = 0;
   frames_dropped_ = 0;
+  state_timer_started_ = false;
   active_ = true;
   RCLCPP_INFO(kLogger, "Activated, start seq %u. Waiting for position targets.", seq_);
   return CallbackReturn::SUCCESS;
@@ -171,8 +193,9 @@ CallbackReturn LaikaUsbHardwareInterface::on_deactivate(const rclcpp_lifecycle::
   // command timeout (quads_firmware branch feat/usb-cmd-timeout: no CMD_JOINTS for
   // 100 ms -> FAULT, motors IDLE). Older firmware has no such timeout.
   active_ = false;
-  RCLCPP_INFO(kLogger, "Deactivated. Frames sent: %lu, dropped: %lu",
-    static_cast<unsigned long>(frames_sent_), static_cast<unsigned long>(frames_dropped_));
+  RCLCPP_INFO(kLogger, "Deactivated. Frames sent: %lu, dropped: %lu, bad received: %lu",
+    static_cast<unsigned long>(frames_sent_), static_cast<unsigned long>(frames_dropped_),
+    static_cast<unsigned long>(reader_.bad_frames()));
   return CallbackReturn::SUCCESS;
 }
 
@@ -184,6 +207,16 @@ CallbackReturn LaikaUsbHardwareInterface::on_cleanup(const rclcpp_lifecycle::Sta
 }
 
 CallbackReturn LaikaUsbHardwareInterface::on_shutdown(const rclcpp_lifecycle::State &)
+{
+  active_ = false;
+  serial_.close();
+  return CallbackReturn::SUCCESS;
+}
+
+// Called after read() returned ERROR. Nothing more is sent, so the firmware's command
+// timeout stops the motors if it has not already. SUCCESS = back to "unconfigured",
+// so the hardware can be configured again without restarting the controller manager.
+CallbackReturn LaikaUsbHardwareInterface::on_error(const rclcpp_lifecycle::State &)
 {
   active_ = false;
   serial_.close();
@@ -215,14 +248,77 @@ LaikaUsbHardwareInterface::export_command_interfaces()
   return command_interfaces;
 }
 
-////////////////////// read: echo commands (no feedback in the protocol yet) /////////////////////////
-return_type LaikaUsbHardwareInterface::read(const rclcpp::Time &, const rclcpp::Duration &)
+////////////////////// read: joint state from the STATE reports /////////////////////////
+bool LaikaUsbHardwareInterface::receive(bool & got_state)
 {
-  for (auto & joint : joints_) {
-    if (std::isfinite(joint.position_command)) {
-      joint.position_state = std::clamp(joint.position_command, joint.min_position, joint.max_position);
-      joint.velocity_state = std::isfinite(joint.velocity_command) ? joint.velocity_command : 0.0;
+  got_state = false;
+  uint8_t buf[512];
+  // Normally one pass (~80 bytes per 200 Hz cycle). The limit keeps this loop short even
+  // if something floods the port; the rest is read in the next cycle.
+  for (int pass = 0; pass < 16; ++pass) {
+    const long n = serial_.read_some(buf, sizeof(buf));
+    if (n < 0) {
+      return false;
     }
+    if (n == 0) {
+      break;
+    }
+    for (long i = 0; i < n; ++i) {
+      if (!reader_.push(buf[i]) || reader_.type() != quads_usb::kState) {
+        continue;  // frame not finished, broken, or not for us (e.g. ACK)
+      }
+      const uint8_t old_sys_state = state_.sys_state;
+      if (!quads_usb::unpack_state(reader_.payload(), reader_.payload_size(), state_)) {
+        RCLCPP_WARN_THROTTLE(kLogger, throttle_clock_, 1000,
+          "Ignored a STATE report with a wrong length or NaN (%zu bytes, expected %zu)",
+          reader_.payload_size(), quads_usb::kStatePayloadSize);
+        continue;
+      }
+      if (!have_state_ || state_.sys_state != old_sys_state) {
+        RCLCPP_INFO(kLogger, "STM32 state: %u %s", state_.sys_state,
+          sys_state_name(state_.sys_state));
+      }
+      have_state_ = true;
+      got_state = true;
+    }
+  }
+  if (got_state) {
+    for (auto & joint : joints_) {
+      joint.position_state = state_.joints[joint.usb_index].q;
+      joint.velocity_state = state_.joints[joint.usb_index].qd;
+    }
+  }
+  return true;
+}
+
+return_type LaikaUsbHardwareInterface::read(const rclcpp::Time & time, const rclcpp::Duration &)
+{
+  bool got_state = false;
+  if (!receive(got_state)) {
+    RCLCPP_ERROR(kLogger, "Lost the serial port: %s. Unplugged, or the board was reset?",
+      std::strerror(errno));
+    return return_type::ERROR;
+  }
+  if (!active_) {
+    return return_type::OK;  // nothing is being driven: keep the values fresh, judge nothing
+  }
+
+  // Checked after receiving, so a stall of our own loop is not blamed on the board:
+  // its reports are then waiting in the OS buffer.
+  if (got_state || !state_timer_started_) {
+    last_state_time_ = time;
+    state_timer_started_ = true;
+  } else if ((time - last_state_time_).seconds() > kStateTimeoutS) {
+    RCLCPP_ERROR(kLogger, "No STATE report from the STM32 for %.0f ms%s",
+      (time - last_state_time_).seconds() * 1000.0,
+      have_state_ ? "" : ". None received at all: does the firmware send STATE (0x84)?");
+    return return_type::ERROR;
+  }
+
+  if (have_state_ && state_.sys_state == quads_usb::kSysFault) {
+    RCLCPP_ERROR(kLogger, "STM32 is in FAULT, motors are off. The reason is in its RTT log. "
+      "Reset the board, then start again.");
+    return return_type::ERROR;
   }
   return return_type::OK;
 }

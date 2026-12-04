@@ -13,12 +13,13 @@
     <!-- usb_index = joint index in the firmware (quads_firmware Core/Inc/joint_interface.h:
          KNEE_INDEX 0, HIP_INDEX 1). Positions are joint-side rad, relative to the pose
          the firmware calibrated at power-on, NOT the URDF zero.
-         TBD: min/max below are a conservative test window, not the real joint limits. -->
+         TBD: min/max below are a conservative test window, not the real joint limits.
+         The hip is kept smaller until its motor calibration has been checked. -->
     <joint name="hip_joint">
       <param name="usb_index">1</param>
       <command_interface name="position">
-        <param name="min">-0.5</param>
-        <param name="max">0.5</param>
+        <param name="min">-0.1</param>
+        <param name="max">0.1</param>
       </command_interface>
       <command_interface name="velocity"/>
       <command_interface name="effort"/>
