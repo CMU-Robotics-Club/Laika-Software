@@ -10,9 +10,11 @@ def launch_setup(context, *args, **kwargs):
     log_level = context.launch_configurations['log_level']
     # config = context.launch_configurations['config']
     controller_type = context.launch_configurations['controller_type']
+    serial_port = context.launch_configurations['serial_port']
     print("")
     print("log_level:           " + log_level)
     print("controller_type:     " + controller_type)
+    print("serial_port:         " + serial_port)
     print("")
 
     if log_level == "default":
@@ -27,6 +29,11 @@ def launch_setup(context, *args, **kwargs):
         controller_pkg = 'laika_cartesian_impedance_controller'
         controller_name = 'laika_cartesian_impedance_controller'
         config_filename = 'real_leg_impedance_controller_config.yaml'
+    elif controller_type == "position":
+        # Joint targets by hand (std_msgs/Float64MultiArray), PD runs on the STM32
+        controller_pkg = 'laika_hardware_interface'
+        controller_name = 'position_controller'
+        config_filename = 'usb_leg_position_controller.yaml'
     elif controller_type == "simple_pid":
         controller_pkg = 'laika_simple_pid_controller'
         controller_name = 'laika_simple_pid_controller'
@@ -43,7 +50,8 @@ def launch_setup(context, *args, **kwargs):
         'fly': 'false',
         'slide': 'false',
         'leg_only': 'true',
-        'simulation': 'false'
+        'simulation': 'false',
+        'serial_port': serial_port
     }).toxml()
     
     # robot description publisher
@@ -115,8 +123,17 @@ def generate_launch_description():
     launch_arguments.append(
             DeclareLaunchArgument(
                 'controller_type',
-                default_value='pid',
-                description='Which controller to run: [pid, simple_pid, impedance]'
+                default_value='position',
+                description='Which controller to run: [position, pid, simple_pid, impedance]. '
+                            'Only position works over USB: the others need an effort state, which the STM32 does not send'
+                )
+            )
+
+    launch_arguments.append(
+            DeclareLaunchArgument(
+                'serial_port',
+                default_value='/dev/ttyACM0',
+                description='STM32 command port (CDC0). Prefer the stable /dev/serial/by-id/...-if00 path'
                 )
             )
     return LaunchDescription(launch_arguments + [OpaqueFunction(function=launch_setup)])

@@ -3,7 +3,7 @@
 <package format="3">
   <name>laika_hardware_interface</name>
   <version>0.0.0</version>
-  <description>hardware interface to control motors using an odrive s1</description>
+  <description>hardware interface to the STM32 over USB, which controls the motors</description>
   <maintainer email="alexander@minor.pw">Alexander Minor</maintainer>
   <license>GNU General Public License v3.0</license>
 
@@ -20,8 +20,9 @@
   <depend>ros2_control</depend>
   <depend>ros2_controllers</depend>
   <depend>ros2controlcli</depend>
-  <depend>can-utils</depend>
   <depend>foxglove_bridge</depend>
+
+  <test_depend>ament_cmake_gtest</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

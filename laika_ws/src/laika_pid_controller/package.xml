@@ -20,7 +20,6 @@
   <depend>ros2_control</depend>
   <depend>ros2_controllers</depend>
   <depend>ros2controlcli</depend>
-  <depend>can-utils</depend>
   <depend>foxglove_bridge</depend>
 
   <export>
