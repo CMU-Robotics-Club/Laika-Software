@@ -4,7 +4,6 @@
     <xacro:arg name="slide" default="false"/>
     <xacro:arg name="leg_only" default="false"/>
     <xacro:arg name="simulation" default="false"/>
-    <xacro:arg name="usb" default="false"/>
     <xacro:arg name="serial_port" default="/dev/ttyACM0"/>
 
     <xacro:include filename="$(find laika_description)/xacro/const.xacro"/>
@@ -66,16 +65,9 @@
       <xacro:if value="$(arg simulation)">
         <xacro:include filename="$(find laika_hardware_interface)/config/sim_leg_hardware_interface_config.xacro"/>
       </xacro:if>
-      <!-- real -->
+      <!-- real: USB to the STM32, which runs the PD loop -->
       <xacro:unless value="$(arg simulation)">
-        <!-- CAN direct to the ODrives -->
-        <xacro:unless value="$(arg usb)">
-          <xacro:include filename="$(find laika_hardware_interface)/config/real_leg_hardware_interface_config.xacro"/>
-        </xacro:unless>
-        <!-- USB to the STM32, which runs the PD loop -->
-        <xacro:if value="$(arg usb)">
-          <xacro:include filename="$(find laika_hardware_interface)/config/usb_leg_hardware_interface_config.xacro"/>
-        </xacro:if>
+        <xacro:include filename="$(find laika_hardware_interface)/config/usb_leg_hardware_interface_config.xacro"/>
       </xacro:unless>
     </xacro:if>
 </robot>

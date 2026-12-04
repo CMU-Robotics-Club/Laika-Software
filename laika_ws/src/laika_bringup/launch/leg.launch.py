@@ -10,14 +10,11 @@ def launch_setup(context, *args, **kwargs):
     log_level = context.launch_configurations['log_level']
     # config = context.launch_configurations['config']
     controller_type = context.launch_configurations['controller_type']
-    hardware = context.launch_configurations['hardware']
     serial_port = context.launch_configurations['serial_port']
     print("")
     print("log_level:           " + log_level)
     print("controller_type:     " + controller_type)
-    print("hardware:            " + hardware)
-    if hardware == 'usb':
-        print("serial_port:         " + serial_port)
+    print("serial_port:         " + serial_port)
     print("")
 
     if log_level == "default":
@@ -33,7 +30,7 @@ def launch_setup(context, *args, **kwargs):
         controller_name = 'laika_cartesian_impedance_controller'
         config_filename = 'real_leg_impedance_controller_config.yaml'
     elif controller_type == "position":
-        # Joint targets by hand (std_msgs/Float64MultiArray), PD runs on the STM32. Needs hardware:=usb
+        # Joint targets by hand (std_msgs/Float64MultiArray), PD runs on the STM32
         controller_pkg = 'laika_hardware_interface'
         controller_name = 'position_controller'
         config_filename = 'usb_leg_position_controller.yaml'
@@ -54,7 +51,6 @@ def launch_setup(context, *args, **kwargs):
         'slide': 'false',
         'leg_only': 'true',
         'simulation': 'false',
-        'usb': 'true' if hardware == 'usb' else 'false',
         'serial_port': serial_port
     }).toxml()
     
@@ -127,23 +123,17 @@ def generate_launch_description():
     launch_arguments.append(
             DeclareLaunchArgument(
                 'controller_type',
-                default_value='pid',
-                description='Which controller to run: [pid, simple_pid, impedance, position]'
+                default_value='position',
+                description='Which controller to run: [position, pid, simple_pid, impedance]. '
+                            'Only position works over USB: the others need an effort state, which the STM32 does not send'
                 )
             )
 
     launch_arguments.append(
             DeclareLaunchArgument(
-                'hardware',
-                default_value='can',
-                description='How the Jetson reaches the motors: [can (SocketCAN to ODrives), usb (STM32 over USB)]'
-                )
-            )
-    launch_arguments.append(
-            DeclareLaunchArgument(
                 'serial_port',
                 default_value='/dev/ttyACM0',
-                description='hardware:=usb only: STM32 command port (CDC0). Prefer the stable /dev/serial/by-id/...-if00 path'
+                description='STM32 command port (CDC0). Prefer the stable /dev/serial/by-id/...-if00 path'
                 )
             )
     return LaunchDescription(launch_arguments + [OpaqueFunction(function=launch_setup)])
