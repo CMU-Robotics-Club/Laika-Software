@@ -23,7 +23,7 @@ export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST  # other machines on the Wi-Fi ca
 1. With motor power OFF, reset the STM32.
 2. Start ROS and wait for `STM32 state: 1 WAIT_CAN`:
    ```bash
-   ros2 launch laika_bringup leg.launch.py hardware:=usb controller_type:=position \
+   ros2 launch laika_bringup leg.launch.py \
      serial_port:=$(ls /dev/serial/by-id/usb-CMU_Robotics_Club_Quads_MCU_*-if00)
    ```
 3. Keep clear, hand on the e-stop. Turn motor power on and wait for `5 RUNNING`. The motors are now armed.
