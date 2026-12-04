@@ -21,20 +21,16 @@ foreach(Dependency IN ITEMS ${DEPENDENCIES})
 endforeach()
 ament_export_dependencies(${DEPENDENCIES})
 
-######### ODrive Hardware Interface
+######### USB Hardware Interface
 add_library(
   laika_hardware_interface
   SHARED
-  odrive_base/src/socket_can.cpp
-  odrive_base/src/epoll_event_loop.cpp
-  hardware/laika_hardware_interface.cpp
   hardware/quads_usb_protocol.cpp
   hardware/usb_serial.cpp
   hardware/laika_usb_hardware_interface.cpp
 )
 target_compile_features(laika_hardware_interface PUBLIC cxx_std_20)
 target_include_directories(laika_hardware_interface PRIVATE hardware/include)
-target_include_directories(laika_hardware_interface PRIVATE odrive_base/include)
 # Modern CMake targets: ament_target_dependencies is gone in Lyrical, these work in Jazzy too
 target_link_libraries(
   laika_hardware_interface
@@ -47,7 +43,6 @@ target_link_libraries(
 pluginlib_export_plugin_description_file(hardware_interface laika_hardware_interface.xml)
 install(TARGETS laika_hardware_interface EXPORT export_laika_hardware_interface)
 install(DIRECTORY hardware/include DESTINATION share/laika_hardware_interface)
-install(DIRECTORY odrive_base/include DESTINATION share/laika_hardware_interface)
 
 install(
   DIRECTORY config
